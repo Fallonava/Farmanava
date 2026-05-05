@@ -1,0 +1,619 @@
+import { createFileRoute, useRouter } from '@tanstack/react-router'
+import { useState, useEffect, useRef } from 'react'
+import { motion, AnimatePresence } from 'framer-motion'
+import { Search, Plus, Minus, Trash2, CreditCard, Banknote, ShoppingCart, CheckCircle2, AlertCircle, Printer, Package } from 'lucide-react'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import api from '../lib/api'
+import { AppShell } from './index'
+import { useDynamicIsland, HARMONY_SPRING } from '../contexts/DynamicIslandContext'
+import jsPDF from 'jspdf'
+import html2canvas from 'html2canvas'
+
+export const Route = createFileRoute('/kasir')({
+  component: KasirPage,
+})
+
+// Apple 2026 / HarmonyOS Fluid Physics
+const SPRING = HARMONY_SPRING
+
+function KasirPage() {
+  const router = useRouter()
+  const queryClient = useQueryClient()
+  const [activeMenu, setActiveMenu] = useState('Kasir (POS)')
+  const [isMounted, setIsMounted] = useState(false)
+  const [user, setUser] = useState<any>(null)
+  const island = useDynamicIsland()
+  
+  const [searchQuery, setSearchQuery] = useState('')
+  const [cart, setCart] = useState<any[]>([])
+  const [paymentMethod, setPaymentMethod] = useState('cash')
+  const [isCheckingOut, setIsCheckingOut] = useState(false)
+  const [checkoutSuccess, setCheckoutSuccess] = useState<any>(null)
+
+  // Prescription & Discount State
+  const [usePrescription, setUsePrescription] = useState(false)
+  const [doctorName, setDoctorName] = useState('')
+  const [patientName, setPatientName] = useState('')
+  const [prescriptionNumber, setPrescriptionNumber] = useState('')
+  const [discountAmount, setDiscountAmount] = useState<number | ''>('')
+
+
+  useEffect(() => {
+    setIsMounted(true)
+    if (!localStorage.getItem('auth_token')) { router.navigate({ to: '/login' }); return }
+    try { setUser(JSON.parse(localStorage.getItem('auth_user') || '{}')) } catch {}
+  }, [])
+
+  // Debounced search query
+  const [debouncedSearch, setDebouncedSearch] = useState('')
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(searchQuery), 300)
+    return () => clearTimeout(timer)
+  }, [searchQuery])
+
+  // Search API
+  const { data: searchResults, isLoading: isSearching } = useQuery({
+    queryKey: ['medicines-search', debouncedSearch],
+    queryFn: () => api.get(`/medicines/search?q=${debouncedSearch}`).then(r => r.data),
+    enabled: isMounted && debouncedSearch.length > 0,
+  })
+
+  const [selectedPrescriptionId, setSelectedPrescriptionId] = useState<number | null>(null)
+
+  // Fetch ready prescriptions
+  const { data: readyPrescriptions } = useQuery({
+    queryKey: ['ready-prescriptions'],
+    queryFn: () => api.get('/prescriptions?status=ready').then(r => r.data),
+    enabled: isMounted && !checkoutSuccess,
+  })
+
+  // Add to cart
+  const addToCart = (medicine: any) => {
+    if (medicine.total_stock <= 0) return; // Cannot add out of stock
+    
+    setCart(current => {
+      const existing = current.find(item => item.medicine_id === medicine.id)
+      if (existing) {
+        if (existing.qty >= medicine.total_stock) return current; // Max stock reached
+        return current.map(item => 
+          item.medicine_id === medicine.id ? { ...item, qty: item.qty + 1 } : item
+        )
+      }
+      return [...current, { 
+        medicine_id: medicine.id, 
+        name: medicine.name, 
+        unit_price: medicine.base_price, 
+        qty: 1,
+        max_stock: medicine.total_stock 
+      }]
+    })
+  }
+
+  // Update Cart Qty
+  const updateQty = (id: number, delta: number) => {
+    setCart(current => current.map(item => {
+      if (item.medicine_id === id) {
+        const newQty = item.qty + delta;
+        if (newQty > 0 && newQty <= item.max_stock) {
+          return { ...item, qty: newQty }
+        }
+      }
+      return item;
+    }))
+  }
+
+  const removeFromCart = (id: number) => {
+    setCart(current => current.filter(item => item.medicine_id !== id))
+  }
+
+  const totalAmount = cart.reduce((sum, item) => sum + (item.unit_price * item.qty), 0)
+
+  // Checkout Mutation
+  const checkoutMutation = useMutation({
+    mutationFn: (data: any) => api.post('/transactions', data).then(r => r.data),
+    onSuccess: (data) => {
+      setCheckoutSuccess(data)
+      setCart([])
+      queryClient.invalidateQueries({ queryKey: ['dashboard-stats'] })
+      queryClient.invalidateQueries({ queryKey: ['medicines-search'] })
+      island.show('success', `Transaksi ${data.transaction?.invoice_number || ''} berhasil!`)
+    },
+    onError: (error: any) => {
+      island.show('error', error.response?.data?.message || 'Terjadi kesalahan saat checkout.')
+      setIsCheckingOut(false)
+    }
+  })
+
+  const handleCheckout = () => {
+    if (cart.length === 0) return;
+    setIsCheckingOut(true)
+    
+    const payload: any = {
+      items: cart.map(i => ({ medicine_id: i.medicine_id, qty: i.qty, unit_price: i.unit_price })),
+      payment_method: paymentMethod
+    }
+
+    if (usePrescription) {
+      payload.doctor_name = doctorName
+      payload.patient_name = patientName
+      payload.prescription_number = prescriptionNumber
+      if (selectedPrescriptionId) {
+        payload.prescription_id = selectedPrescriptionId
+      }
+    }
+
+    if (discountAmount && Number(discountAmount) > 0) {
+      payload.discount_amount = Number(discountAmount)
+    }
+
+    checkoutMutation.mutate(payload)
+  }
+
+  const resetKasir = () => {
+    setCheckoutSuccess(null)
+    setIsCheckingOut(false)
+    setSearchQuery('')
+    setUsePrescription(false)
+    setDoctorName('')
+    setPatientName('')
+    setPrescriptionNumber('')
+    setDiscountAmount('')
+    setSelectedPrescriptionId(null)
+  }
+
+  const handleLogout = async () => {
+    try { await api.post('/logout') } catch {}
+    localStorage.removeItem('auth_token')
+    localStorage.removeItem('auth_user')
+    router.navigate({ to: '/login' })
+  }
+
+  const receiptRef = useRef<HTMLDivElement>(null)
+  const [isPrinting, setIsPrinting] = useState(false)
+
+  const printReceipt = async () => {
+    if (!receiptRef.current || !checkoutSuccess) return
+    setIsPrinting(true)
+    try {
+      const canvas = await html2canvas(receiptRef.current, {
+        scale: 3,
+        backgroundColor: '#ffffff',
+        useCORS: true,
+      })
+      const imgData = canvas.toDataURL('image/png')
+      const paperWidth = 80  // 80mm standard thermal
+      const pdf = new jsPDF({
+        orientation: 'portrait',
+        unit: 'mm',
+        format: [paperWidth, (canvas.height * paperWidth) / canvas.width]
+      })
+      pdf.addImage(imgData, 'PNG', 0, 0, paperWidth, (canvas.height * paperWidth) / canvas.width)
+      pdf.save(`Struk_${checkoutSuccess.invoice_number}.pdf`)
+      island.show('success', 'Struk berhasil dicetak')
+    } catch (error) {
+      console.error('Failed to print receipt', error)
+      island.show('error', 'Gagal mencetak struk')
+    } finally {
+      setIsPrinting(false)
+    }
+  }
+
+  if (!isMounted) return <div className="min-h-screen bg-[#f5f5f7]" />
+
+  return (
+    <AppShell activeMenu={activeMenu} setActiveMenu={setActiveMenu} user={user} onLogout={handleLogout}>
+      <div className="h-full flex flex-col lg:flex-row gap-6 p-6">
+        
+        {/* Left Column: Search & Results */}
+        <div className="flex-1 flex flex-col h-full bg-white/85 dark:bg-slate-900/80 border border-white/70 dark:border-slate-800/80 backdrop-blur-2xl rounded-3xl p-6 shadow-sm overflow-hidden transition-colors">
+          <div className="mb-6 relative">
+            <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-400" />
+            <input 
+              type="text" 
+              placeholder="Cari obat berdasarkan nama atau SKU..."
+              className="w-full pl-12 pr-4 py-4 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-2xl text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/50 transition-all font-medium placeholder:font-normal placeholder:text-slate-400 dark:placeholder:text-slate-500"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              disabled={isCheckingOut || checkoutSuccess}
+            />
+          </div>
+
+          <div className="flex-1 overflow-y-auto space-y-3 pr-2">
+            {searchQuery === '' ? (
+              <div className="h-full flex flex-col items-center justify-center text-slate-400 dark:text-slate-500">
+                <Search className="w-12 h-12 mb-4 opacity-20" />
+                <p>Ketik untuk mencari obat...</p>
+              </div>
+            ) : isSearching ? (
+               <div className="space-y-3">
+                 {[1, 2, 3].map(i => (
+                   <div key={i} className="flex items-center justify-between p-4 bg-slate-50 dark:bg-slate-800/50 rounded-2xl animate-pulse border border-slate-100 dark:border-slate-800">
+                     <div className="space-y-2">
+                       <div className="w-32 h-4 bg-slate-200 dark:bg-slate-700 rounded" />
+                       <div className="w-20 h-3 bg-slate-200 dark:bg-slate-700 rounded" />
+                     </div>
+                     <div className="w-16 h-8 bg-slate-200 dark:bg-slate-700 rounded-xl" />
+                   </div>
+                 ))}
+               </div>
+            ) : searchResults?.length > 0 ? (
+              searchResults.map((med: any) => (
+                <motion.div 
+                  key={med.id}
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  whileHover={{ scale: 1.01, backgroundColor: document.documentElement.classList.contains('dark') ? '#1e293b' : '#f8fafc' }}
+                  whileTap={{ scale: 0.98 }}
+                  onClick={() => addToCart(med)}
+                  className={`flex items-center justify-between p-4 bg-white dark:bg-slate-800/50 border rounded-2xl cursor-pointer transition-colors ${med.total_stock > 0 ? 'border-slate-200 dark:border-slate-700 hover:border-blue-300 dark:hover:border-blue-500/50 shadow-sm' : 'border-red-100 dark:border-red-900/30 bg-red-50/30 dark:bg-red-900/10 opacity-60 cursor-not-allowed'}`}
+                >
+                  <div>
+                    <h4 className="font-bold text-slate-900 dark:text-white">{med.name}</h4>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">SKU: {med.sku} • Stok: <span className={med.total_stock > 0 ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-red-500 dark:text-red-400 font-semibold'}>{med.total_stock} {med.unit}</span></p>
+                  </div>
+                  <div className="text-right">
+                    <p className="font-bold text-blue-700 dark:text-blue-400">Rp {med.base_price.toLocaleString('id-ID')}</p>
+                    {med.total_stock > 0 ? (
+                       <p className="text-[10px] text-slate-400 mt-1 flex items-center justify-end gap-1"><Plus className="w-3 h-3" /> Tambah</p>
+                    ) : (
+                       <p className="text-[10px] text-red-500 mt-1 flex items-center justify-end gap-1"><AlertCircle className="w-3 h-3" /> Kosong</p>
+                    )}
+                  </div>
+                </motion.div>
+              ))
+            ) : (
+              <div className="h-full flex flex-col items-center justify-center text-slate-400 dark:text-slate-500">
+                <Package className="w-12 h-12 mb-4 opacity-20" />
+                <p>Obat tidak ditemukan.</p>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right Column: Cart & Checkout */}
+        <div className="w-full lg:w-96 flex flex-col h-full shrink-0">
+          <AnimatePresence mode="wait">
+            {!checkoutSuccess ? (
+               <motion.div 
+                 key="cart"
+                 initial={{ opacity: 0, x: 20 }}
+                 animate={{ opacity: 1, x: 0 }}
+                 exit={{ opacity: 0, scale: 0.95 }}
+                 className="flex-1 flex flex-col bg-white dark:bg-slate-900 rounded-3xl overflow-hidden shadow-xl relative border border-slate-200 dark:border-slate-800"
+               >
+                 <div className="p-6 border-b border-slate-100 dark:border-slate-800">
+                   <h3 className="text-lg font-bold flex items-center gap-2 text-slate-900 dark:text-white">
+                     <ShoppingCart className="w-5 h-5 text-blue-500 dark:text-blue-400" />
+                     Keranjang
+                   </h3>
+                 </div>
+
+                 <div className="flex-1 overflow-y-auto p-6 space-y-4">
+                    {cart.length === 0 ? (
+                      <div className="h-full flex flex-col items-center justify-center text-slate-400 dark:text-slate-500">
+                        <ShoppingCart className="w-12 h-12 mb-4 opacity-20" />
+                        <p className="text-sm text-center text-slate-400 dark:text-slate-500">Keranjang masih kosong.<br/>Cari dan pilih obat untuk menambahkan.</p>
+                      </div>
+                    ) : (
+                      <AnimatePresence>
+                        {cart.map(item => (
+                          <motion.div 
+                            key={item.medicine_id}
+                            initial={{ opacity: 0, scale: 0.9 }}
+                            animate={{ opacity: 1, scale: 1 }}
+                            exit={{ opacity: 0, scale: 0.8 }}
+                            layout
+                            className="bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/50 p-4 rounded-2xl flex flex-col gap-3"
+                          >
+                            <div className="flex justify-between items-start">
+                              <h4 className="font-semibold text-sm line-clamp-2 pr-2 text-slate-900 dark:text-white">{item.name}</h4>
+                              <button onClick={() => removeFromCart(item.medicine_id)} className="p-1 text-slate-400 hover:text-red-500 dark:hover:text-red-400 transition-colors bg-white dark:bg-slate-800 border border-slate-200 dark:border-transparent rounded-lg">
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            <div className="flex items-center justify-between">
+                              <p className="text-sm font-bold text-blue-600 dark:text-blue-300">Rp {(item.unit_price * item.qty).toLocaleString('id-ID')}</p>
+                              <div className="flex items-center gap-2 bg-white dark:bg-slate-900 p-1 rounded-xl border border-slate-200 dark:border-slate-800">
+                                <button onClick={() => updateQty(item.medicine_id, -1)} className="p-1.5 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg text-slate-500 dark:text-slate-400 transition-colors">
+                                  <Minus className="w-3 h-3" />
+                                </button>
+                                <span className="text-sm font-bold w-5 text-center text-slate-900 dark:text-white">{item.qty}</span>
+                                <button onClick={() => updateQty(item.medicine_id, 1)} className="p-1.5 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg text-slate-500 dark:text-slate-400 transition-colors" disabled={item.qty >= item.max_stock}>
+                                  <Plus className="w-3 h-3" />
+                                </button>
+                              </div>
+                            </div>
+                          </motion.div>
+                        ))}
+                      </AnimatePresence>
+                    )}
+                 </div>
+
+                 {/* Discount & Prescription Panel */}
+                 <div className="p-4 border-t border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-4">
+                   <div className="flex items-center justify-between">
+                     <label className="text-sm font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+                       <input 
+                         type="checkbox" 
+                         checked={usePrescription} 
+                         onChange={(e) => setUsePrescription(e.target.checked)}
+                         className="rounded text-blue-500 focus:ring-blue-500 bg-slate-100 border-slate-300"
+                       />
+                       Gunakan Resep Dokter
+                     </label>
+                   </div>
+                   
+                   <AnimatePresence>
+                     {usePrescription && (
+                       <motion.div 
+                         initial={{ height: 0, opacity: 0 }}
+                         animate={{ height: 'auto', opacity: 1 }}
+                         exit={{ height: 0, opacity: 0 }}
+                         className="space-y-3 overflow-hidden"
+                       >
+                         {readyPrescriptions && readyPrescriptions.length > 0 && (
+  <div className="mb-2">
+    <select 
+      className="w-full p-2.5 bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/30 rounded-xl text-sm font-semibold text-blue-800 dark:text-blue-300 focus:ring-2 focus:ring-blue-500 appearance-none"
+      value={selectedPrescriptionId || ''}
+      onChange={(e) => {
+        const pId = Number(e.target.value)
+        setSelectedPrescriptionId(pId)
+        const p = readyPrescriptions.find((x: any) => x.id === pId)
+        if (p) {
+          setDoctorName(p.doctor_name)
+          setPatientName(p.patient_name)
+          setPrescriptionNumber(p.prescription_number)
+        } else {
+          setDoctorName('')
+          setPatientName('')
+          setPrescriptionNumber('')
+        }
+      }}
+    >
+      <option value="">-- Tarik dari E-Resep yang Disiapkan --</option>
+      {readyPrescriptions.map((p: any) => (
+        <option key={p.id} value={p.id}>{p.prescription_number} - {p.patient_name}</option>
+      ))}
+    </select>
+  </div>
+)}
+<input 
+  type="text" 
+  placeholder="Nama Dokter"
+                           value={doctorName}
+                           onChange={(e) => setDoctorName(e.target.value)}
+                           className="w-full p-2.5 text-sm bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-xl"
+                         />
+                         <input 
+                           type="text" 
+                           placeholder="Nama Pasien" 
+                           value={patientName}
+                           onChange={(e) => setPatientName(e.target.value)}
+                           className="w-full p-2.5 text-sm bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-xl"
+                         />
+                         <input 
+                           type="text" 
+                           placeholder="No. Resep" 
+                           value={prescriptionNumber}
+                           onChange={(e) => setPrescriptionNumber(e.target.value)}
+                           className="w-full p-2.5 text-sm bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-xl"
+                         />
+                       </motion.div>
+                     )}
+                   </AnimatePresence>
+
+                   <div className="flex items-center gap-2">
+                     <span className="text-sm font-semibold text-slate-700 dark:text-slate-300">Diskon (Rp):</span>
+                     <input 
+                       type="number" 
+                       min="0"
+                       placeholder="0"
+                       value={discountAmount}
+                       onChange={(e) => setDiscountAmount(e.target.value ? Number(e.target.value) : '')}
+                       className="flex-1 p-2.5 text-sm font-bold text-right bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-blue-500/50"
+                     />
+                   </div>
+                 </div>
+
+                 {/* Checkout Panel */}
+                 <div className="p-6 bg-slate-50 dark:bg-slate-950/80 border-t border-slate-100 dark:border-slate-800 z-10">
+                   <div className="flex items-center justify-between mb-2">
+                     <p className="text-sm text-slate-500 dark:text-slate-400">Subtotal</p>
+                     <p className="text-sm font-bold text-slate-700 dark:text-slate-300">Rp {totalAmount.toLocaleString('id-ID')}</p>
+                   </div>
+                   {Number(discountAmount) > 0 && (
+                     <div className="flex items-center justify-between mb-2 text-red-500">
+                       <p className="text-sm">Diskon</p>
+                       <p className="text-sm font-bold">- Rp {Number(discountAmount).toLocaleString('id-ID')}</p>
+                     </div>
+                   )}
+                   <div className="flex items-center justify-between mb-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+                     <p className="text-sm font-bold text-slate-900 dark:text-white">Total Tagihan</p>
+                     <p className="text-2xl font-extrabold text-blue-600 dark:text-blue-400">Rp {Math.max(0, totalAmount - Number(discountAmount)).toLocaleString('id-ID')}</p>
+                   </div>
+                   
+                   <div className="grid grid-cols-2 gap-2 mb-4">
+                     <button 
+                       onClick={() => setPaymentMethod('cash')}
+                       className={`p-3 rounded-xl flex items-center justify-center gap-2 text-sm font-semibold transition-all border ${
+                         paymentMethod === 'cash'
+                           ? 'bg-blue-50 dark:bg-blue-600/20 border-blue-400 dark:border-blue-500 text-blue-700 dark:text-blue-400'
+                           : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-blue-300 dark:hover:bg-slate-700'
+                       }`}
+                     >
+                       <Banknote className="w-4 h-4" /> Tunai
+                     </button>
+                     <button 
+                       onClick={() => setPaymentMethod('qris')}
+                       className={`p-3 rounded-xl flex items-center justify-center gap-2 text-sm font-semibold transition-all border ${
+                         paymentMethod === 'qris'
+                           ? 'bg-emerald-50 dark:bg-emerald-600/20 border-emerald-400 dark:border-emerald-500 text-emerald-700 dark:text-emerald-400'
+                           : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-emerald-300 dark:hover:bg-slate-700'
+                       }`}
+                     >
+                       <CreditCard className="w-4 h-4" /> QRIS
+                     </button>
+                   </div>
+
+                   <button 
+                     onClick={handleCheckout}
+                     disabled={cart.length === 0 || isCheckingOut}
+                     className="w-full py-4 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 dark:disabled:text-slate-500 text-white font-bold rounded-2xl transition-colors shadow-[0_4px_20px_rgba(37,99,235,0.3)] disabled:shadow-none"
+                   >
+                     {isCheckingOut ? 'Memproses...' : 'Bayar Sekarang'}
+                   </button>
+                 </div>
+               </motion.div>
+            ) : (
+               <motion.div 
+                 key="success"
+                 initial={{ opacity: 0, scale: 0.95 }}
+                 animate={{ opacity: 1, scale: 1 }}
+                 className="flex-1 flex flex-col bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-100 dark:border-emerald-900/50 rounded-3xl overflow-hidden shadow-xl transition-colors"
+               >
+                 <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+                   <motion.div 
+                     initial={{ scale: 0 }}
+                     animate={{ scale: 1 }}
+                     transition={{ type: 'spring', damping: 15 }}
+                     className="w-20 h-20 bg-emerald-100 dark:bg-emerald-900/50 rounded-full flex items-center justify-center mb-6"
+                   >
+                     <CheckCircle2 className="w-10 h-10 text-emerald-600 dark:text-emerald-400" />
+                   </motion.div>
+                   <h3 className="text-2xl font-extrabold text-slate-900 dark:text-white mb-2">Pembayaran Berhasil!</h3>
+                   <p className="text-slate-500 dark:text-slate-400 mb-6">No. Invoice: <span className="font-mono font-bold text-slate-700 dark:text-slate-300">{checkoutSuccess.invoice_number}</span></p>
+                   
+                   <div className="w-full bg-white dark:bg-slate-900/80 rounded-2xl p-4 border border-slate-100 dark:border-slate-800 shadow-sm mb-8 text-left transition-colors">
+                     <p className="text-xs text-slate-400 mb-1">Total Tagihan</p>
+                     <p className="text-xl font-bold text-slate-900 dark:text-white">Rp {Number(checkoutSuccess.total_amount).toLocaleString('id-ID')}</p>
+                   </div>
+
+                   <div className="w-full space-y-3 mt-auto">
+                     <button 
+                       onClick={printReceipt} 
+                       disabled={isPrinting}
+                       className="w-full py-3.5 bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-semibold rounded-2xl hover:bg-slate-800 dark:hover:bg-slate-200 transition-colors shadow-md flex items-center justify-center gap-2"
+                     >
+                       <Printer className="w-4 h-4" /> {isPrinting ? 'Menyiapkan PDF...' : 'Cetak Struk PDF'}
+                     </button>
+                     <button onClick={resetKasir} className="w-full py-3.5 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold rounded-2xl hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors border border-slate-200 dark:border-slate-700">
+                       Transaksi Baru
+                     </button>
+                   </div>
+                 </div>
+               </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+
+      </div>
+
+      {/* Hidden Receipt — 80mm Thermal Simulation */}
+      {checkoutSuccess && (
+        <div className="fixed top-[200vh] left-[200vw] pointer-events-none opacity-0">
+          <div ref={receiptRef} className="bg-white p-5 text-black font-mono" style={{ width: '302px', fontSize: '12px', lineHeight: '1.5' }}>
+            
+            {/* Header */}
+            <div className="text-center mb-4">
+              <p className="font-black text-base tracking-wide">FARMANAVA</p>
+              <p className="font-bold text-sm">{user?.branch_name || 'APOTEK UTAMA'}</p>
+              <p className="text-[11px] mt-0.5">SIA: 449.1/{new Date().getFullYear()}.01</p>
+              <p className="text-[11px]">Jl. Kesehatan No. 123, {user?.branch_city || 'Indonesia'}</p>
+              <p className="text-[11px]">Telp: {user?.branch_phone || '(021) 000-0000'}</p>
+            </div>
+
+            {/* Divider */}
+            <div className="border-t-2 border-dashed border-black my-2" />
+
+            {/* Transaction Info */}
+            <div className="space-y-0.5 mb-3">
+              <div className="flex justify-between">
+                <span>No Struk</span>
+                <span className="font-bold">{checkoutSuccess.invoice_number}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Kasir</span>
+                <span>{user?.name || 'Kasir'}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Waktu</span>
+                <span>{new Date().toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' })}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Bayar</span>
+                <span className="font-bold uppercase">{checkoutSuccess.payment_method === 'cash' ? 'Tunai' : 'QRIS'}</span>
+              </div>
+            </div>
+
+            {/* Prescription (if any) */}
+            {checkoutSuccess.doctor_name && (
+              <>
+                <div className="border-t border-dashed border-black/40 my-2" />
+                <div className="space-y-0.5 mb-2">
+                  <p className="font-bold text-[11px] uppercase tracking-wider mb-1">Data Resep</p>
+                  <div className="flex justify-between"><span>Dokter</span><span>{checkoutSuccess.doctor_name}</span></div>
+                  <div className="flex justify-between"><span>Pasien</span><span>{checkoutSuccess.patient_name}</span></div>
+                  <div className="flex justify-between"><span>No.Resep</span><span>{checkoutSuccess.prescription_number}</span></div>
+                </div>
+              </>
+            )}
+
+            <div className="border-t border-dashed border-black/40 my-2" />
+
+            {/* Items */}
+            <p className="font-bold text-[11px] uppercase tracking-wider mb-1">Detail Pembelian</p>
+            <div className="space-y-2 mb-3">
+              {checkoutSuccess.items?.map((item: any, idx: number) => (
+                <div key={idx}>
+                  <p className="font-bold">{item.medicine?.name || 'Item'}</p>
+                  <div className="flex justify-between text-[11px]">
+                    <span>{item.qty} x Rp {Number(item.unit_price).toLocaleString('id-ID')}</span>
+                    <span className="font-semibold">Rp {(item.qty * item.unit_price).toLocaleString('id-ID')}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Totals */}
+            <div className="border-t-2 border-dashed border-black mt-1 pt-2">
+              <div className="flex justify-between mb-1">
+                <span>Subtotal</span>
+                <span>Rp {Number(checkoutSuccess.total_amount + (checkoutSuccess.discount_amount || 0)).toLocaleString('id-ID')}</span>
+              </div>
+              {Number(checkoutSuccess.discount_amount) > 0 && (
+                <div className="flex justify-between text-[11px] mb-1">
+                  <span>Diskon</span>
+                  <span>- Rp {Number(checkoutSuccess.discount_amount).toLocaleString('id-ID')}</span>
+                </div>
+              )}
+              <div className="flex justify-between font-black text-sm pt-1 border-t border-dashed border-black/40">
+                <span>TOTAL</span>
+                <span>Rp {Number(checkoutSuccess.total_amount).toLocaleString('id-ID')}</span>
+              </div>
+            </div>
+
+            {/* QR Code */}
+            <div className="flex flex-col items-center mt-4">
+              <img
+                src={`https://api.qrserver.com/v1/create-qr-code/?size=80x80&data=${encodeURIComponent(checkoutSuccess.invoice_number)}`}
+                alt="QR Invoice"
+                className="w-20 h-20"
+              />
+              <p className="text-[10px] mt-1 text-center">{checkoutSuccess.invoice_number}</p>
+            </div>
+
+            {/* Footer */}
+            <div className="text-center mt-4 text-[10px] space-y-0.5">
+              <div className="border-t border-dashed border-black/30 pt-2" />
+              <p className="font-bold">— Terima Kasih —</p>
+              <p>Semoga Lekas Sembuh 🌿</p>
+              <p className="text-[9px] text-black/50 mt-2">Struk ini adalah bukti transaksi yang sah</p>
+              <p className="text-[9px] text-black/50">farmanava.co.id</p>
+            </div>
+          </div>
+        </div>
+      )}
+    </AppShell>
+  )
+}

@@ -1,0 +1,15 @@
+{
+  "folders": [
+    {
+      "name": "Backend (Laravel 13)",
+      "path": "api"
+    },
+    {
+      "name": "Frontend (Turborepo)",
+      "path": "frontend"
+    }
+  ],
+  "settings": {
+    "editor.formatOnSave": true
+  }
+}
